@@ -21,7 +21,7 @@ impl Parser<'_> {
 
         if text.starts_with("r\"") {
             let inner = text.get(2..text.len() - 1).ok_or(())?;
-            return Ok(ExprKind::Str(vec![StrPart::Text(inner.to_string())]));
+            return Ok(ExprKind::Str(vec![StrPart::Text(inner.replace("\r\n", "\n"))]));
         }
 
         if text.starts_with("b\"") {
@@ -120,6 +120,12 @@ impl Parser<'_> {
             if bytes[i] == b'\n' {
                 text.push('\n');
                 i += 1 + margin_at(i + 1);
+                continue;
+            }
+
+            if bytes[i] == b'\r' && bytes.get(i + 1) == Some(&b'\n') {
+                text.push('\n');
+                i += 2 + margin_at(i + 2);
                 continue;
             }
 
@@ -222,11 +228,15 @@ fn inner_lines(s: &str) -> (usize, usize, usize) {
 
     let Some(&last) = breaks.last() else { return (0, s.len(), 0) };
     let spaces = |at: usize| s[at + 1..].bytes().take_while(|&b| b == b' ').count();
-    let is_blank = |at: usize| s[at + 1 + spaces(at)..].starts_with(['\n', '\r']);
+    let is_blank = |at: usize| {
+        let rest = &s[at + 1 + spaces(at)..];
+        rest.starts_with('\n') || rest.starts_with("\r\n")
+    };
     let margin = breaks.iter().filter(|&&at| !is_blank(at)).map(|&at| spaces(at)).min().unwrap_or(0);
-    let first = if breaks[0] == 0 { 1 } else { 0 };
+    let first = if breaks[0] == 0 || (breaks[0] == 1 && bytes[0] == b'\r') { breaks[0] + 1 } else { 0 };
+    let last_start = if last > 0 && bytes[last - 1] == b'\r' { last - 1 } else { last };
     let ends_alone = last + 1 + spaces(last) == s.len();
-    (first, if ends_alone { last.max(first) } else { s.len() }, margin)
+    (first, if ends_alone { last_start.max(first) } else { s.len() }, margin)
 }
 
 /// `n:>5` → (`n`, `>5`). A spec is the text after the last `:` when it

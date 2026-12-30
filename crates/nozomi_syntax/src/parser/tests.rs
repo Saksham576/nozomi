@@ -366,3 +366,93 @@ fn a_text_without_its_end_is_one_error() {
         }
     }
 }
+
+#[test]
+fn windows_line_ends_in_texts_match_unix() {
+    use crate::ast::StrPart;
+
+    let expr_of = |source: &str| {
+        let (file, errors) = crate::parser::parse_file(source);
+        assert!(errors.is_empty(), "errors in {source:?}: {errors:?}");
+        assert_eq!(parse(source).tree.to_text(), source, "not lossless: {source:?}");
+        let [Stmt::Let { value, .. }] = &file.items[..] else { panic!("expected one let: {source:?}") };
+        value.kind.clone()
+    };
+
+    let cases = [
+        "let s = \"one\ntwo\"\n",
+        "let s = \"\n  one\n\n  two\n  \"\n",
+        "let s = \"\n\"\n",
+        "let s = \"\n  \"\n",
+        "let s = \"one\n#{x}\ntwo\"\n",
+        "let s = \"\n  #{x}\n  #{y}\n  \"\n",
+        "let s = r\"one\ntwo\"\n",
+        "let s = b\"one\ntwo\"\n",
+        "let s = b\"\n  one\n  two\n  \"\n",
+        "let s = sql\"\n  select 1\n  from t\n  \"\n",
+        "let s = \"a\\r\nb\\r\"\n",
+        "let s = b\"a\\r\nb\\r\"\n",
+    ];
+
+    for lf in cases {
+        let crlf = lf.replace('\n', "\r\n");
+        let lf_kind = expr_of(lf);
+        let crlf_kind = expr_of(&crlf);
+        match (lf_kind, crlf_kind) {
+            (ExprKind::Str(a), ExprKind::Str(b)) => {
+                assert_eq!(a.len(), b.len(), "{lf:?}");
+                for (pa, pb) in a.iter().zip(b.iter()) {
+                    match (pa, pb) {
+                        (StrPart::Text(ta), StrPart::Text(tb)) => assert_eq!(ta, tb, "{lf:?}"),
+                        (StrPart::Hole { spec: sa, .. }, StrPart::Hole { spec: sb, .. }) => {
+                            assert_eq!(sa, sb, "{lf:?}");
+                        }
+                        _ => panic!("mismatched parts for {lf:?}: {pa:?} vs {pb:?}"),
+                    }
+                }
+            }
+            (ExprKind::Bytes(a), ExprKind::Bytes(b)) => assert_eq!(a, b, "{lf:?}"),
+            (ExprKind::Call(_, a), ExprKind::Call(_, b)) => {
+                assert_eq!(a.len(), b.len(), "{lf:?}");
+                for (aa, ab) in a.iter().zip(b.iter()) {
+                    assert!(
+                        matches!(
+                            (&aa.value.kind, &ab.value.kind),
+                            (ExprKind::Str(pa), ExprKind::Str(pb))
+                                if pa.len() == pb.len()
+                                    && pa.iter().zip(pb.iter()).all(|pair| matches!(
+                                        pair,
+                                        (StrPart::Text(ta), StrPart::Text(tb)) if ta == tb
+                                    ))
+                        ),
+                        "{lf:?}"
+                    );
+                }
+            }
+            (ExprKind::Tagged { tag: ta, parts: a }, ExprKind::Tagged { tag: tb, parts: b }) => {
+                assert_eq!(ta, tb, "{lf:?}");
+                assert_eq!(a.len(), b.len(), "{lf:?}");
+                for (pa, pb) in a.iter().zip(b.iter()) {
+                    if let (StrPart::Text(sa), StrPart::Text(sb)) = (pa, pb) {
+                        assert_eq!(sa, sb, "{lf:?}");
+                    }
+                }
+            }
+            (a, b) => panic!("mismatched kinds for {lf:?}: {a:?} vs {b:?}"),
+        }
+    }
+
+    // An escaped `\r` stays `\r` in both texts and byte literals.
+    assert!(
+        matches!(expr_of("let s = \"\\r\"\r\n"), ExprKind::Str(p) if matches!(&p[..], [StrPart::Text(t)] if t == "\r"))
+    );
+    assert!(matches!(expr_of("let s = b\"\\r\"\r\n"), ExprKind::Bytes(b) if b == b"\r"));
+
+    // Error spans inside a hole and after a multiline string stay aligned with byte offsets.
+    let broken = "let s = \"one\r\n#{1 +}\r\ntwo\"\r\nlet x = )\r\n";
+    let (_, errors) = crate::parser::parse_file(broken);
+    assert_eq!(errors.len(), 2, "{errors:?}");
+    let close = broken.find('}').unwrap();
+    assert_eq!(errors[0].range, close..close);
+    assert_eq!(&broken[errors[1].range.clone()], ")");
+}

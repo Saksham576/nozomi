@@ -160,3 +160,91 @@ fn documented_options_of_each_command_still_work() {
         assert_eq!(code, Some(0), "{args:?}: stdout={stdout}\nstderr={stderr}");
     }
 }
+
+#[test]
+fn windows_line_ends_give_the_same_text_in_run_and_build() {
+    let folder = for_test("commands-crlf-texts");
+    let program = "\
+let main () =
+  let plain = \"one
+two\"
+  let indented = \"
+    one
+
+    two
+    \"
+  let word = \"mid\"
+  let hole = \"one
+#{word}
+two\"
+  let raw = r\"one
+two\"
+  let bytes = b\"one
+two\"
+  let escaped = \"a\\r
+b\\r\"
+  let escaped_bytes = b\"a\\r
+b\\r\"
+  print plain.len
+  print indented.len
+  print hole.len
+  print raw.len
+  print bytes.len
+  print escaped.len
+  print escaped_bytes.len
+";
+    let lf = folder.join("lf.nz");
+    let crlf = folder.join("crlf.nz");
+    std::fs::write(&lf, program).unwrap();
+    std::fs::write(&crlf, program.replace('\n', "\r\n")).unwrap();
+
+    let lf_str = lf.to_string_lossy().into_owned();
+    let crlf_str = crlf.to_string_lossy().into_owned();
+    let expected = "7\n8\n11\n7\n7\n5\n5\n";
+
+    let (code, lf_run, stderr) = run(&["run", &lf_str]);
+    assert_eq!(code, Some(0), "lf run stderr: {stderr}");
+    assert_eq!(lf_run, expected);
+
+    let (code, crlf_run, stderr) = run(&["run", &crlf_str]);
+    assert_eq!(code, Some(0), "crlf run stderr: {stderr}");
+    assert_eq!(crlf_run, lf_run);
+
+    let lf_bin = folder.join("lf_bin");
+    let crlf_bin = folder.join("crlf_bin");
+    for (src, bin) in [(&lf_str, &lf_bin), (&crlf_str, &crlf_bin)] {
+        let bin_str = bin.to_string_lossy().into_owned();
+        let (code, _, stderr) = run(&["build", src, "-o", &bin_str]);
+        assert_eq!(code, Some(0), "build {src} stderr: {stderr}");
+        let out = Command::new(bin).output().expect("run built binary");
+        assert!(out.status.success(), "built {src}: {}", String::from_utf8_lossy(&out.stderr));
+        assert_eq!(String::from_utf8_lossy(&out.stdout), expected, "built {src}");
+    }
+
+    // Error places after and inside CRLF multiline texts match LF line/column numbers.
+    let err_program = "let main () =\n  let s = \"one\n#{missing}\ntwo\"\n  print also_missing\n";
+    let lf_err = folder.join("err_lf.nz");
+    let crlf_err = folder.join("err_crlf.nz");
+    std::fs::write(&lf_err, err_program).unwrap();
+    std::fs::write(&crlf_err, err_program.replace('\n', "\r\n")).unwrap();
+
+    let (code_lf, _, stderr_lf) = run(&["check", lf_err.to_str().unwrap()]);
+    let (code_crlf, _, stderr_crlf) = run(&["check", crlf_err.to_str().unwrap()]);
+    assert_eq!(code_lf, Some(1));
+    assert_eq!(code_crlf, Some(1));
+    assert!(stderr_lf.contains("err_lf.nz:3:3"), "{stderr_lf}");
+    assert!(stderr_crlf.contains("err_crlf.nz:3:3"), "{stderr_crlf}");
+    assert!(stderr_lf.contains("err_lf.nz:5:9"), "{stderr_lf}");
+    assert!(stderr_crlf.contains("err_crlf.nz:5:9"), "{stderr_crlf}");
+
+    // `nozomi fmt` keeps the `\r\n` line ends of a file.
+    let fmt_file = folder.join("fmt_crlf.nz");
+    let unformatted = "let main () =\r\n  let n=1+2\r\n  let s = \"one\r\ntwo\"\r\n  print s.len + n\r\n";
+    std::fs::write(&fmt_file, unformatted).unwrap();
+    let (code, _, stderr) = run(&["fmt", fmt_file.to_str().unwrap()]);
+    assert_eq!(code, Some(0), "fmt stderr: {stderr}");
+    assert_eq!(
+        std::fs::read_to_string(&fmt_file).unwrap(),
+        "let main () =\r\n  let n = 1 + 2\r\n  let s = \"one\r\ntwo\"\r\n  print s.len + n\r\n"
+    );
+}
