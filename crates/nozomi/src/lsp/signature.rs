@@ -483,7 +483,8 @@ impl<'a> Finder<'a> {
             | Resolved::Field { .. }
             | Resolved::Const { .. }
             | Resolved::TraitVal { .. }
-            | Resolved::BuiltinMethod { .. } => {
+            | Resolved::BuiltinMethod { .. }
+            | Resolved::Language { .. } => {
                 let (line, doc, _) = describe(self.analysis, resolved)?;
                 let (head, parts) = split_arrows(&line)?;
                 Some(Signature::of_arrows(head, &parts, is_static, doc))
