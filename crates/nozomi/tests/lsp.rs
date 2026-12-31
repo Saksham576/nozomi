@@ -1640,13 +1640,18 @@ let main () : Result<(), String> =
     check_references("references-forms", source, &["tm", "abs", "Range", "checked", "size", "by", "other", "step"]);
 }
 
-/// The code that hover shows for a word, at the first place of `line` in the program.
-fn hovered(c: &mut Client, uri: &str, source: &str, line: &str, word: &str) -> String {
+/// All that hover shows for a word, at the first place of `line` in the program.
+fn hover_text(c: &mut Client, uri: &str, source: &str, line: &str, word: &str) -> String {
     let at = source.find(line).unwrap() + line.find(word).unwrap();
     let (line, column) = (source[..at].matches('\n').count(), source[..at].rsplit('\n').next().unwrap().len());
     let answer = c.call("textDocument/hover", td_pos(uri, line as i64, column as i64));
     let contents = answer.get("result").and_then(|r| r.get("contents")).and_then(|c| c.get("value"));
-    contents.and_then(Json::str).unwrap_or("").lines().nth(1).unwrap_or("").to_string()
+    contents.and_then(Json::str).unwrap_or("").to_string()
+}
+
+/// The code that hover shows for a word, at the first place of `line` in the program.
+fn hovered(c: &mut Client, uri: &str, source: &str, line: &str, word: &str) -> String {
+    hover_text(c, uri, source, line, word).lines().nth(1).unwrap_or("").to_string()
 }
 
 #[test]
@@ -1693,12 +1698,49 @@ let main () =
         ("if let Some word", "word", "let word: String"),
         ("shared.y", "y", "y: f64"),
         ("~(name: String)", "String", "struct String deriving Eq, Ord"),
-        ("Rust.std.process.id", "std", ""),
+        ("Rust.std.process.id", "std", "Rust.std"),
         ("Rust.std.process.id", "id", "val id : () -> u32"),
         ("use Rust.std.rc.Rc", "Rc", "struct Rust.std.rc.Rc<T>"),
         ("Rc.new", "Rc", "struct Rust.std.rc.Rc<T>"),
     ] {
         assert_eq!(hovered(&mut c, &uri, source, line, word), code, "`{word}` in `{line}`");
+    }
+
+    assert_eq!(c.shutdown_and_exit(), 0);
+}
+
+#[test]
+fn hover_knows_the_names_of_the_language() {
+    let dir = workspace("hover-language");
+    let mut c = Client::start(&dir.join("std-cache"));
+    c.initialize(false, false);
+    let uri = path_to_uri(&dir.join("main.nz"));
+    let source = "\
+use Rust.std.rc.Rc
+
+let main () =
+  let n: usize = 3
+  let _shared = Rc.new n
+  let answer: Result<usize, String> = Ok n
+  match answer with
+    | Ok value -> print value
+    | Err problem -> print problem
+  print \"hello\"
+";
+    c.did_open(&uri, 1, source);
+
+    for (line, word, code, sentence) in [
+        ("print \"hello\"", "print", "val print : T -> ()", "Writes a value"),
+        ("let answer: Result<usize, String> = Ok n", "Ok", "Result.Ok T", "A Result that worked"),
+        ("| Ok value", "Ok", "Result.Ok T", "A Result that worked"),
+        ("let n: usize", "usize", "usize", "A whole number without a sign"),
+        ("use Rust.std.rc.Rc", "Rust", "Rust", "names of Rust crates"),
+        ("use Rust.std.rc.Rc", "std", "Rust.std", "The Rust crate `std`"),
+        ("use Rust.std.rc.Rc", "rc", "Rust.std.rc", "A module of the Rust crate `std`"),
+    ] {
+        let hover = hover_text(&mut c, &uri, source, line, word);
+        assert!(hover.contains(code), "`{word}` in `{line}`: {hover}");
+        assert!(hover.contains(sentence), "`{word}` in `{line}`: {hover}");
     }
 
     assert_eq!(c.shutdown_and_exit(), 0);

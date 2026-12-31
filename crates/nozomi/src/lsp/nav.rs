@@ -4,6 +4,7 @@
 use crate::lsp::std_cache::StdCache;
 use nozomi_compiler::ast::*;
 use nozomi_compiler::build::{expr_kind_tag, Analysis};
+use nozomi_compiler::builtins::PRELUDE;
 use nozomi_compiler::check::open_types::{borrows_of_closure, type_of_fun};
 use nozomi_compiler::check::{builtin_signature, Ty};
 use nozomi_compiler::link::shared_names::without_traits;
@@ -86,6 +87,13 @@ pub enum Resolved<'a> {
     },
     InterfaceJump {
         target_span: Span,
+        at_span: Span,
+    },
+    /// A name of the language itself: `print`, `Ok`, `usize`, a Rust crate.
+    /// It has no place in the program to jump to, only something to say.
+    Language {
+        code: String,
+        doc: String,
         at_span: Span,
     },
     /// The `total` of `Order { total }`: a field, and the variable of the same
@@ -380,6 +388,11 @@ pub fn resolve_at<'a>(
         if contains(use_span, global) {
             let (word, span) = word_at(file_text, offset)?;
 
+            // The `std` and `rc` of `use Rust.std.rc.Rc`.
+            if let Some(found) = rust_name(file_text, &span, &file_range) {
+                return Some(found);
+            }
+
             // `Crate.Account` in `use Crate.Account.open`
             if file_range.start + span.end < use_span.end {
                 return resolve_module_name(
@@ -396,7 +409,9 @@ pub fn resolve_at<'a>(
                     Some(Resolved::Module { name, target_span: target_span.clone(), at_span: use_span.clone() })
                 }
                 UseTarget::Item(full) => idx.resolve_item(full, use_span.clone()),
-                UseTarget::RustModule => None,
+                UseTarget::RustModule => {
+                    Some(crate_name(word, file_range.start + span.start..file_range.start + span.end))
+                }
             };
         }
     }
@@ -603,7 +618,7 @@ impl Resolved<'_> {
             }
             Resolved::Module { target_span, .. } | Resolved::InterfaceJump { target_span, .. } => target_span.clone(),
             Resolved::Both { local, .. } => local.definition(analysis)?,
-            Resolved::Cursor { .. } => return None,
+            Resolved::Language { .. } | Resolved::Cursor { .. } => return None,
         })
     }
 
@@ -1825,6 +1840,12 @@ fn resolve_word_in_scope<'a>(
         return None;
     }
 
+    // The `std` and `process` of `Rust.std.process.id`. Its last name is a
+    // thing of the crate, and resolves as itself below.
+    if let Some(found) = rust_name(file_text, &word_span, file_range) {
+        return Some(found);
+    }
+
     // `Shapes.Circle`: only that module has it.
     if let Some(before) = file_text[..word_span.start].strip_suffix('.') {
         let of = before.rsplit(|c: char| !is_ident_char(c) && c != '.').next().unwrap_or("");
@@ -1854,7 +1875,7 @@ fn resolve_word_in_scope<'a>(
                     Some(Resolved::Module { name: word.to_string(), target_span: ts.clone(), at_span: gspan })
                 }
                 UseTarget::Item(full) => idx.resolve_item(full, gspan),
-                UseTarget::RustModule => None,
+                UseTarget::RustModule => Some(crate_name(word, gspan)),
             };
         }
 
@@ -1875,7 +1896,105 @@ fn resolve_word_in_scope<'a>(
     idx.resolve_item(&main_name, gspan.clone())
         .or_else(|| idx.resolve_item(word, gspan.clone()))
         .filter(is_seen)
-        .or_else(|| resolve_module_name(analysis, scope, word, gspan))
+        .or_else(|| resolve_module_name(analysis, scope, word, gspan.clone()))
+        // Nothing of the program has this name, so it may be the language's.
+        .or_else(|| language_name(word, gspan))
+}
+
+/// A name that the language itself gives, with one short sentence about it:
+/// the functions that need no module, the variants of `Option` and `Result`,
+/// and the types that are written the same in every program.
+fn language_name<'a>(word: &str, at_span: Span) -> Option<Resolved<'a>> {
+    let language =
+        |code: String, doc: &str| Some(Resolved::Language { code, doc: doc.to_string(), at_span: at_span.clone() });
+
+    if let Some((_, sig)) = PRELUDE.iter().find(|(name, _)| *name == word) {
+        let doc = match word {
+            "print" => "Writes a value and a new line to the output.",
+            "eprint" => "Writes a value and a new line to the error output.",
+            "drop" => "Gives up a value here, so that it is dropped at this place.",
+            "replace" => "Puts a new value in the place of an old one, and gives the old one back.",
+            "assert" => "Stops the program if what it is given is not true.",
+            "within" => "Runs a task, and stops it if it takes longer than the time that is given.",
+            "join" => "Runs two tasks at the same time, and gives both results.",
+            "join_all" => "Runs every task in a Vector at the same time, and gives every result.",
+            "try_join" => "Runs two tasks at the same time, and stops at the first error.",
+            "race" => "Runs two tasks at the same time, and gives the first result.",
+            _ => "A function of the language, which needs no module.",
+        };
+        return language(format!("val {word} : {sig}"), doc);
+    }
+
+    let (code, doc) = match word {
+        "Some" => ("Option.Some T", "An Option that has a value in it."),
+        "None" => ("Option.None", "An Option that has no value in it."),
+        "Ok" => ("Result.Ok T", "A Result that worked, with the value that it made."),
+        "Err" => ("Result.Err E", "A Result that did not work, with the error that says why."),
+        "Option" => ("enum Option<T>", "A value that may be there, as `Some`, or not there, as `None`."),
+        "Result" => ("enum Result<T, E>", "What worked, as `Ok`, or what went wrong, as `Err`."),
+        "bool" => ("bool", "A value that is `true` or `false`."),
+        "char" => ("char", "One character of text."),
+        "usize" => ("usize", "A whole number without a sign, as large as a place in memory."),
+        "isize" => ("isize", "A whole number with a sign, as large as a place in memory."),
+        "f32" => ("f32", "A number with a point, held in 32 bits."),
+        "f64" => ("f64", "A number with a point, held in 64 bits."),
+        _ => {
+            // `u32` and `i64`: the letter says the sign, the number the bits.
+            let Some((sign, bits)) = word.split_at_checked(1) else { return None };
+            if !matches!(bits, "8" | "16" | "32" | "64" | "128") {
+                return None;
+            }
+
+            let doc = match sign {
+                "u" => format!("A whole number without a sign, held in {bits} bits."),
+                "i" => format!("A whole number with a sign, held in {bits} bits."),
+                _ => return None,
+            };
+            return language(word.to_string(), &doc);
+        }
+    };
+
+    language(code.to_string(), doc)
+}
+
+/// The crate of a name that was brought in from Rust, when nothing more is
+/// known of it than its name.
+fn crate_name<'a>(word: &str, at_span: Span) -> Resolved<'a> {
+    Resolved::Language { code: word.to_string(), doc: format!("`{word}` comes from a Rust crate."), at_span }
+}
+
+/// The `Rust`, the crate and the modules of a `Rust.std.process.id`, but not
+/// its last name: that one is a thing of the crate, with a type of its own.
+fn rust_name<'a>(file_text: &str, word_span: &Span, file_range: &Span) -> Option<Resolved<'a>> {
+    let is_part = |c: char| is_ident_char(c) || c == '.';
+    let start = file_text[..word_span.start].trim_end_matches(is_part).len();
+    let end = file_text.len() - file_text[word_span.end..].trim_start_matches(is_part).len();
+    let path = &file_text[start..end];
+    let mut parts = Vec::new();
+    let mut at = start;
+
+    for part in path.split('.') {
+        parts.push((part, at..at + part.len()));
+        at += part.len() + 1;
+    }
+
+    if parts.len() < 2 || parts[0].0 != "Rust" {
+        return None;
+    }
+
+    let here = parts.iter().position(|(_, span)| span.start == word_span.start)?;
+    let at_span = file_range.start + word_span.start..file_range.start + word_span.end;
+    let language = |code: String, doc: String| Some(Resolved::Language { code, doc, at_span });
+
+    match here {
+        0 => language("Rust".into(), "The names of Rust crates, and of what is in them, start with `Rust.`.".into()),
+        1 => language(format!("Rust.{}", parts[1].0), format!("The Rust crate `{}`.", parts[1].0)),
+        _ if here + 1 < parts.len() => {
+            let upto: Vec<&str> = parts[..=here].iter().map(|(part, _)| *part).collect();
+            language(upto.join("."), format!("A module of the Rust crate `{}`.", parts[1].0))
+        }
+        _ => None,
+    }
 }
 
 fn lookup_local<'a, 'b>(locals: &'b [Vec<LocalEntry<'a>>], name: &str) -> Option<&'b LocalEntry<'a>> {
